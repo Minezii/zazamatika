@@ -52,6 +52,7 @@ const sortOrder = { p: 1, n: 2, b: 3, r: 4, q: 5, k: 6 };
 // История и навигация
 let currentHistoryIndex = -1;
 let historyMoves = []; // Содержит объекты ходов из chess.js
+const beforePawnChange = new WeakMap();
 
 // Мультиплеер
 let socket = null;
@@ -709,9 +710,11 @@ function jumpToHistory(index) {
         game.move(historyMoves[i]);
     }
 
+    const before = beforePawnChange.get(historyMoves[index + 1]);
+    if (before) game.load(before.fen);
     currentHistoryIndex = index;
 
-    if (moveToAnimate) {
+    if (moveToAnimate && moveToAnimate.abilityType !== 'pawn_change') {
         if (isUndo) {
             animateUndoMove(moveToAnimate);
         } else {
@@ -725,10 +728,16 @@ function jumpToHistory(index) {
 
     selectedSquare = null;
     validMoves = [];
+    rebuildAppetiteMap();
+    if (before) {
+        appetiteMap = { ...before.appetite };
+        moraleMap = { ...before.morale };
+        immortalSquares = { ...before.immortal };
+        xrayBishop = before.xray;
+    }
     renderHighlights();
     updateStatus();
     updateHistoryUI();
-    rebuildAppetiteMap();
     updatePieceInfoPanel();
 }
 
@@ -745,15 +754,12 @@ btnNext.addEventListener('click', () => {
 });
 
 function performUndo() {
-    if (historyMoves.length > 0) {
-        // Отменяем последний ход
-        const targetIndex = currentHistoryIndex === historyMoves.length - 1
-            ? currentHistoryIndex - 1
-            : currentHistoryIndex;
-
-        historyMoves = historyMoves.slice(0, targetIndex + 1);
-        jumpToHistory(targetIndex);
-    }
+    if (historyMoves.length === 0) return;
+    atLatestHistory();
+    const targetIndex = historyMoves.length - 2;
+    jumpToHistory(targetIndex);
+    historyMoves = historyMoves.slice(0, targetIndex + 1);
+    updateHistoryUI();
 }
 
 btnUndo.addEventListener('click', () => {
@@ -1026,7 +1032,7 @@ function rebuildAppetiteMap() {
                 }
             }
         }
-        if (move.isAbility) {
+        if (move.isAbility && move.abilityType !== 'pawn_change') {
             // Ручное обновление для способностей, которые chess.js не переваривает
             const piece = tempGame.remove(move.from);
             tempGame.put({ type: move.promotion || move.piece, color: move.color }, move.to);
@@ -1045,12 +1051,13 @@ function rebuildAppetiteMap() {
             tempGame.move(move);
         }
 
-        applyAppetiteForMove(move, tempGame, ownSquares);
+        applyAppetiteForMove({ ...move }, tempGame, ownSquares);
 
         // Восстанавливаем мораль и аппетит из снимков, если они есть (для полной точности при способностях)
         if (move._appetiteSnapshot) appetiteMap = JSON.parse(JSON.stringify(move._appetiteSnapshot));
         if (move._moraleSnapshot) moraleMap = JSON.parse(JSON.stringify(move._moraleSnapshot));
         if (move._immortalSnapshot) immortalSquares = JSON.parse(JSON.stringify(move._immortalSnapshot));
+        if (move.abilityType === 'pawn_change') xrayBishop = beforePawnChange.get(move).xray;
     }
 }
 
@@ -1245,45 +1252,13 @@ function activateAbility(square) {
     const piece = game.get(square);
     if (!piece || moraleMap[square] !== 10) return;
 
+    if (piece.type === 'p') return applyPawnChange(square, true, 'b');
+
     // Сбрасываем мораль
     moraleMap[square] = 0;
     updatePieceInfoPanel();
 
-    if (piece.type === 'p') {
-        // Вычисляем ownSquares ДО хода
-        const boardBefore = game.board();
-        const ownSquares = [];
-        for (let r = 0; r < 8; r++) {
-            for (let c = 0; c < 8; c++) {
-                const p = boardBefore[r][c];
-                if (p && p.color === piece.color) {
-                    ownSquares.push(String.fromCharCode('a'.charCodeAt(0) + c) + (8 - r));
-                }
-            }
-        }
-
-        // Автоматическое превращение в слона (на месте)
-        game.remove(square);
-        game.put({ type: 'b', color: piece.color }, square);
-
-        const move = {
-            from: square, to: square, color: piece.color, piece: 'p', promotion: 'b',
-            flags: 'p', isAbility: true,
-            san: '⚡ Pawn→B'
-        };
-        historyMoves.push(move);
-        currentHistoryIndex = historyMoves.length - 1;
-
-        applyAppetiteForMove(move, game, ownSquares);
-        toggleTurn(game);
-        emitAbility({ type: 'pawn_change', square, pieceType: 'b' });
-
-        initBoard();
-        renderHighlights();
-        updateStatus();
-        updateHistoryUI();
-        showToast('Пешка превратилась в слона');
-    } else if (piece.type === 'n') {
+    if (piece.type === 'n') {
         activeAbility = { type: 'knight_teleport', square: square };
         showToast('Выберите пустую клетку для телепортации коня');
         renderHighlights();
@@ -1309,6 +1284,38 @@ function activateAbility(square) {
     }
 }
 
+function applyPawnChange(square, emit, pieceType) {
+    if (pieceType !== 'b' || currentHistoryIndex < historyMoves.length - 1) return false;
+    if (emit ? (!canPlayOnline() || (isMultiplayer && game.turn() !== myColor))
+             : (!isMultiplayer || game.turn() === myColor)) return false;
+    if (typeof square !== 'string' || !/^[a-h][1-8]$/.test(square) || moraleMap[square] !== 10) return false;
+
+    const before = {
+        fen: game.fen(), appetite: { ...appetiteMap }, morale: { ...moraleMap },
+        immortal: { ...immortalSquares }, xray: xrayBishop
+    };
+    const ownSquares = game.SQUARES.filter(sq => game.get(sq)?.color === game.turn());
+    const move = game.transformPawnToBishop(square);
+    if (!move) return false;
+
+    beforePawnChange.set(move, before);
+    moraleMap[square] = 0;
+    applyAppetiteForMove(move, game, ownSquares);
+    historyMoves.push(move);
+    currentHistoryIndex = historyMoves.length - 1;
+    selectedSquare = null;
+    validMoves = [];
+    if (emit) emitAbility({ type: 'pawn_change', square, pieceType: 'b' });
+
+    initPieces();
+    renderHighlights();
+    updateStatus();
+    updateHistoryUI();
+    updatePieceInfoPanel();
+    showToast('Пешка превратилась в слона');
+    return true;
+}
+
 function emitAbility(data) {
     if (isMultiplayer && currentRoomId && socket) {
         data.roomId = currentRoomId;
@@ -1318,16 +1325,10 @@ function emitAbility(data) {
 
 function applyOpponentAbility(data) {
     const { type, square, targets, pieceType, target } = data;
+    if (type === 'pawn_change') return applyPawnChange(square, false, pieceType);
     moraleMap[square] = 0; // Сброс морали у инициатора
 
-    if (type === 'pawn_change') {
-        const piece = game.get(square);
-        if (piece) {
-            game.remove(square);
-            game.put({ type: pieceType, color: piece.color }, square);
-            toggleTurn(game);
-        }
-    } else if (type === 'knight_teleport') {
+    if (type === 'knight_teleport') {
         const p = game.get(square);
         if (p) {
             game.remove(square);
@@ -1798,7 +1799,6 @@ function setupSocket() {
     client.on('undo_accepted', () => {
         if (!isMultiplayer) return;
         undoPending = false;
-        atLatestHistory();
         performUndo();
         showToast('Последний ход отменён.');
     });

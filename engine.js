@@ -6,6 +6,7 @@ class Chess {
     constructor(fen) {
         this.SQUARES = this._generateSquares();
         this._history = [];
+        this._beforeMove = new WeakMap();
         this._header = {};
         this._comments = {};
         this._debug = true;
@@ -34,6 +35,7 @@ class Chess {
     reset() {
         this.load('rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 1');
         this._history = [];
+        this._beforeMove = new WeakMap();
     }
 
     load(fen) {
@@ -380,7 +382,29 @@ class Chess {
         return false;
     }
 
+    transformPawnToBishop(square) {
+        if (typeof square !== 'string' || !/^[a-h][1-8]$/.test(square)) return null;
+        const pawn = this.get(square);
+        if (!pawn || pawn.type !== 'p' || pawn.color !== this._turn) return null;
+
+        const move = {
+            from: square, to: square, color: pawn.color, piece: 'p', promotion: 'b',
+            flags: 'p', isAbility: true, abilityType: 'pawn_change', san: '⚡ Pawn→B'
+        };
+        this._beforeMove.set(move, this.fen());
+        this.put({ type: 'b', color: pawn.color }, square);
+        this._enPassant = null;
+        this._halfMoves = 0;
+        if (pawn.color === 'b') this._fullMoves++;
+        this._turn = pawn.color === 'w' ? 'b' : 'w';
+        this._history.push(move);
+        return move;
+    }
+
     move(moveInput) {
+        if (moveInput?.abilityType === 'pawn_change') {
+            return this.transformPawnToBishop(moveInput.from);
+        }
         let moveData;
         if (typeof moveInput === 'string') {
             // Basic SAN parsing (not fully implemented, enough for history if needed)
@@ -407,6 +431,8 @@ class Chess {
         const { r: r1, c: c1 } = this._sqToCoords(move.from);
         const { r: r2, c: c2 } = this._sqToCoords(move.to);
         const piece = this._board[r1][c1];
+
+        this._beforeMove.set(move, this.fen());
 
         // SAN generation
         move.san = this._moveToSan(move);
@@ -455,17 +481,8 @@ class Chess {
         const move = this._history.pop();
         if (!move) return null;
 
-        // Simpler to rebuild from history or use snapshots/FEN
-        // For efficiency, rebuilding from FEN of previous states in history is better
-        // But for this engine we'll just implement basic undo logic or reload FEN
-        // Since history doesn't store FENs, we'll need to store them or rethink.
-        // Let's just reset and replay history up to n-1.
-
-        const historySnapshot = [...this._history];
-        this.reset();
-        for (let m of historySnapshot) {
-            this.move(m);
-        }
+        this.load(this._beforeMove.get(move));
+        this._beforeMove.delete(move);
         return move;
     }
 

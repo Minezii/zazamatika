@@ -44,7 +44,7 @@
 Нужны Node.js и npm.
 
 ```bash
-git clone https://github.com/Minezii/zazamatika.git
+git clone --branch zaza-multiplayer-stability https://github.com/Minezii/zazamatika.git
 cd zazamatika
 npm ci
 node server.js
