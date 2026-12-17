@@ -242,22 +242,21 @@ class Chess {
                 }
             }
 
-            // Castling
-            if (!this.in_check()) {
-                if (piece.color === 'w') {
-                    if (this._castling.includes('K') && !this._board[7][5] && !this._board[7][6] && !this._isSquareAttacked('f1', 'b') && !this._isSquareAttacked('g1', 'b')) {
-                        moves.push({ from: 'e1', to: 'g1', color: 'w', piece: 'k', flags: 'k' });
-                    }
-                    if (this._castling.includes('Q') && !this._board[7][1] && !this._board[7][2] && !this._board[7][3] && !this._isSquareAttacked('d1', 'b') && !this._isSquareAttacked('c1', 'b')) {
-                        moves.push({ from: 'e1', to: 'c1', color: 'w', piece: 'k', flags: 'q' });
-                    }
-                } else {
-                    if (this._castling.includes('k') && !this._board[0][5] && !this._board[0][6] && !this._isSquareAttacked('f8', 'w') && !this._isSquareAttacked('g8', 'w')) {
-                        moves.push({ from: 'e8', to: 'g8', color: 'b', piece: 'k', flags: 'k' });
-                    }
-                    if (this._castling.includes('q') && !this._board[0][1] && !this._board[0][2] && !this._board[0][3] && !this._isSquareAttacked('d8', 'w') && !this._isSquareAttacked('c8', 'w')) {
-                        moves.push({ from: 'e8', to: 'c8', color: 'b', piece: 'k', flags: 'q' });
-                    }
+            // Variant edits can leave castling rights set even when a home piece is gone.
+            const homeRow = piece.color === 'w' ? 7 : 0;
+            if (r === homeRow && c === 4 && !this.in_check()) {
+                const enemy = piece.color === 'w' ? 'b' : 'w';
+                const homeRank = this._board[homeRow];
+                const hasFriendlyRook = col => homeRank[col]?.type === 'r' && homeRank[col].color === piece.color;
+                const isAttacked = col => this._isSquareAttacked(this._coordsToSq(homeRow, col), enemy);
+
+                if (this._castling.includes(piece.color === 'w' ? 'K' : 'k') &&
+                    hasFriendlyRook(7) && !homeRank[5] && !homeRank[6] && !isAttacked(5) && !isAttacked(6)) {
+                    moves.push({ from: square, to: this._coordsToSq(homeRow, 6), color: piece.color, piece: 'k', flags: 'k' });
+                }
+                if (this._castling.includes(piece.color === 'w' ? 'Q' : 'q') &&
+                    hasFriendlyRook(0) && !homeRank[1] && !homeRank[2] && !homeRank[3] && !isAttacked(3) && !isAttacked(2)) {
+                    moves.push({ from: square, to: this._coordsToSq(homeRow, 2), color: piece.color, piece: 'k', flags: 'q' });
                 }
             }
         }

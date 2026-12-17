@@ -2,152 +2,138 @@ const express = require('express');
 const http = require('http');
 const { Server } = require('socket.io');
 const path = require('path');
-const fs = require('fs');
-
-const logFile = path.join(__dirname, 'debug.log');
-
-function logToFile(msg) {
-    const timestamp = new Date().toISOString();
-    try {
-        fs.appendFileSync(logFile, `[${timestamp}] ${msg}\n`);
-    } catch (e) {
-        console.error('Logging failed:', e);
-    }
-    console.log(`[${timestamp}] ${msg}`);
-}
-
+const { randomBytes } = require('crypto');
 
 const app = express();
 const server = http.createServer(app);
+const recoveryWindow = 20_000;
 const io = new Server(server, {
-    cors: {
-        origin: "*",
-        methods: ["GET", "POST"]
+    connectionStateRecovery: { maxDisconnectionDuration: recoveryWindow }
+});
+
+for (const [url, file] of Object.entries({
+    '/': 'index.html', '/index.html': 'index.html',
+    '/engine.js': 'engine.js', '/script.js': 'script.js', '/style.css': 'style.css'
+})) {
+    app.get(url, (req, res) => res.sendFile(path.join(__dirname, file)));
+}
+
+const rooms = new Map();
+const roomCode = /^[A-Z0-9]{6}$/;
+const nickname = value => typeof value === 'string' && value.trim().slice(0, 40) || 'Гость';
+
+function closeRoom(room, message) {
+    rooms.delete(room.id);
+    for (const player of [room.host, room.guest].filter(Boolean)) {
+        clearTimeout(player.timer);
+        const client = io.sockets.sockets.get(player.id);
+        if (!client) continue;
+        client.emit('room_closed', message);
+        client.leave(room.id);
+        delete client.data.roomId;
     }
-});
+}
 
-// Раздача статики (клиента) из текущей директории
-app.use(express.static(__dirname));
-
-// Хранилище комнат
-// Хранилище комнат
-// rooms[roomId] = { hostId: string, guestId: string, hostColor: 'w' | 'b', hostName: string, guestName: string }
-const rooms = {};
-
-io.on('connection', (socket) => {
-    logToFile(`User connected: ${socket.id}`);
-
-    // Создание комнаты
-    socket.on('create_room', (data) => {
-        // data = { color: 'w' | 'b' | 'random', nickname: string }
-        const roomId = Math.random().toString(36).substring(2, 8).toUpperCase(); // 6 случайных символов
-
-        let hostColor = data.color;
-        if (hostColor === 'random') {
-            hostColor = Math.random() > 0.5 ? 'w' : 'b';
-        }
-
-        rooms[roomId] = {
-            hostId: socket.id,
-            guestId: null,
-            hostColor: hostColor,
-            hostName: data.nickname || 'Гость'
-        };
-
-        socket.join(roomId);
-        socket.emit('room_created', { roomId, color: hostColor });
-        console.log(`Room ${roomId} created by ${socket.id} (Color: ${hostColor}, Name: ${data.nickname})`);
-    });
-
-    // Подключение к комнате
-    socket.on('join_room', (data) => {
-        // Поддержка старого и нового формата: (roomId) или ({ roomId, nickname })
-        let roomId = '';
-        let nickname = 'Гость';
-
-        if (typeof data === 'string') {
-            roomId = data.toUpperCase();
+io.on('connection', socket => {
+    const currentRoom = () => rooms.get(socket.data.roomId);
+    const getPlayer = room => [room?.host, room?.guest].find(player => player?.id === socket.id);
+    if (socket.recovered && socket.data.roomId) {
+        const room = currentRoom();
+        const player = getPlayer(room);
+        if (player) {
+            clearTimeout(player.timer);
+            player.timer = null;
+            io.to(room.id).emit('room_presence', { paused: Boolean(room.host.timer || room.guest?.timer) });
         } else {
-            roomId = (data.roomId || '').toUpperCase();
-            nickname = data.nickname || 'Гость';
+            socket.leave(socket.data.roomId);
+            delete socket.data.roomId;
+            socket.emit('room_closed', 'Комната уже закрыта.');
         }
+    }
 
-        const room = rooms[roomId];
+    socket.on('create_room', (data, reply) => {
+        if (typeof reply !== 'function') return;
+        if (currentRoom()) return reply({ error: 'Сначала выйдите из текущей комнаты.' });
+        let color = data?.color;
+        if (!['w', 'b', 'random'].includes(color)) return reply({ error: 'Выберите цвет фигур.' });
+        if (color === 'random') color = Math.random() < 0.5 ? 'w' : 'b';
 
-        if (!room) {
-            socket.emit('error_message', 'Комната не найдена.');
-            return;
-        }
+        let id;
+        do { id = randomBytes(3).toString('hex').toUpperCase(); } while (rooms.has(id));
+        const host = { id: socket.id, color, name: nickname(data.nickname), timer: null };
+        rooms.set(id, { id, host, guest: null, undoBy: null });
+        socket.data.roomId = id;
+        socket.join(id);
+        reply({ roomId: id, color });
+        io.to(id).emit('room_presence', { paused: false });
+    });
 
-        if (room.guestId) {
-            socket.emit('error_message', 'Комната уже заполнена.');
-            return;
-        }
+    socket.on('join_room', (data, reply) => {
+        if (typeof reply !== 'function') return;
+        if (currentRoom()) return reply({ error: 'Сначала выйдите из текущей комнаты.' });
+        const id = typeof data?.roomId === 'string' ? data.roomId.trim().toUpperCase() : '';
+        if (!roomCode.test(id)) return reply({ error: 'Введите код из шести букв или цифр.' });
+        const room = rooms.get(id);
+        if (!room) return reply({ error: 'Комната не найдена.' });
+        if (room.guest) return reply({ error: 'Комната уже заполнена.' });
+        if (room.host.timer) return reply({ error: 'Хозяин комнаты переподключается. Попробуйте ещё раз.' });
 
-        room.guestId = socket.id;
-        room.guestName = nickname;
-        socket.join(roomId);
-
-        const guestColor = room.hostColor === 'w' ? 'b' : 'w';
-
-        // Уведомляем гостя (и передаем имя хоста)
-        socket.emit('room_joined', { roomId, color: guestColor, opponentName: room.hostName });
-
-        // Уведомляем обоих о начале игры
-        io.to(roomId).emit('game_started', {
-            hostName: room.hostName,
-            guestName: room.guestName,
-            hostColor: room.hostColor
+        const color = room.host.color === 'w' ? 'b' : 'w';
+        room.guest = { id: socket.id, color, name: nickname(data.nickname), timer: null };
+        socket.data.roomId = id;
+        socket.join(id);
+        reply({ roomId: id, color });
+        io.to(id).emit('game_started', {
+            hostName: room.host.name, guestName: room.guest.name, hostColor: room.host.color
         });
-        console.log(`${socket.id} joined room ${roomId}`);
     });
 
-    // Передача хода
-    socket.on('make_move', (data) => {
-        // data: { roomId, move }
-        socket.to(data.roomId).emit('opponent_move', data.move);
+    function activeRoom(roomId) {
+        const room = currentRoom();
+        if (room?.id === roomId && room.guest && getPlayer(room)) return room;
+    }
+    socket.on('make_move', data => {
+        const room = activeRoom(data?.roomId);
+        if (room && data.move) socket.to(room.id).emit('opponent_move', data.move);
+    });
+    socket.on('use_ability', data => {
+        const room = activeRoom(data?.roomId);
+        if (room && typeof data.type === 'string') socket.to(room.id).emit('opponent_ability', data);
     });
 
-    socket.on('use_ability', (data) => {
-        // data: { roomId, type, square, ... }
-        socket.to(data.roomId).emit('opponent_ability', data);
+    socket.on('request_undo', id => {
+        const room = activeRoom(id);
+        if (!room || room.undoBy) return;
+        room.undoBy = socket.id;
+        socket.to(room.id).emit('undo_requested');
     });
+    for (const [event, result] of [['accept_undo', 'undo_accepted'], ['reject_undo', 'undo_rejected']]) {
+        socket.on(event, id => {
+            const room = activeRoom(id);
+            if (!room?.undoBy || room.undoBy === socket.id) return;
+            room.undoBy = null;
+            io.to(room.id).emit(result);
+        });
+    }
 
-    // Система отмены хода
-    socket.on('request_undo', (roomId) => {
-        socket.to(roomId).emit('undo_requested');
+    socket.on('leave_room', () => {
+        const room = currentRoom();
+        if (getPlayer(room)) closeRoom(room, 'Сетевой матч завершён: один из игроков вышел.');
     });
-
-    socket.on('accept_undo', (roomId) => {
-        socket.to(roomId).emit('undo_accepted');
-    });
-
-    socket.on('reject_undo', (roomId) => {
-        socket.to(roomId).emit('undo_rejected');
-    });
-
-    socket.on('log', (msg) => {
-        logToFile(`[CLIENT ${socket.id}] ${msg}`);
-    });
-
-    // Отключение
-    socket.on('disconnect', () => {
-        console.log('User disconnected:', socket.id);
-
-        // Поиск комнаты, где этот юзер был
-        for (const roomId in rooms) {
-            const room = rooms[roomId];
-            if (room.hostId === socket.id || room.guestId === socket.id) {
-                // Если кто-то отключился, уведомляем второго игрока
-                socket.to(roomId).emit('opponent_disconnected');
-                delete rooms[roomId];
-                break;
-            }
+    socket.on('disconnect', reason => {
+        const room = currentRoom();
+        const player = getPlayer(room);
+        if (!player) return;
+        if (reason === 'client namespace disconnect') {
+            closeRoom(room, 'Соперник вышел из комнаты.');
+            return;
         }
+        player.timer = setTimeout(() => closeRoom(room, 'Время на восстановление связи истекло. Комната закрыта.'), recoveryWindow);
+        socket.to(room.id).emit('room_presence', { paused: true });
     });
 });
 
-const PORT = process.env.PORT || 3000;
-server.listen(PORT, () => {
-    console.log(`Server listening on http://localhost:${PORT}`);
+const port = Number(process.env.PORT ?? 3000);
+server.listen(port, process.env.HOST, () => {
+    console.log(`Server listening on http://localhost:${server.address().port}`);
 });

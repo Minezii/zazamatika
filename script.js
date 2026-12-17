@@ -3,24 +3,28 @@ window.addEventListener('click', (e) => {
     console.log('[DEBUG] GLOBAL CLICK target:', e.target, 'classes:', e.target.className, 'id:', e.target.id);
 }, true);
 
-const pieceImages = {
-    'w': {
-        'p': 'https://images.chesscomfiles.com/chess-themes/pieces/neo/150/wp.png',
-        'n': 'https://images.chesscomfiles.com/chess-themes/pieces/neo/150/wn.png',
-        'b': 'https://images.chesscomfiles.com/chess-themes/pieces/neo/150/wb.png',
-        'r': 'https://images.chesscomfiles.com/chess-themes/pieces/neo/150/wr.png',
-        'q': 'https://images.chesscomfiles.com/chess-themes/pieces/neo/150/wq.png',
-        'k': 'https://images.chesscomfiles.com/chess-themes/pieces/neo/150/wk.png'
-    },
-    'b': {
-        'p': 'https://images.chesscomfiles.com/chess-themes/pieces/neo/150/bp.png',
-        'n': 'https://images.chesscomfiles.com/chess-themes/pieces/neo/150/bn.png',
-        'b': 'https://images.chesscomfiles.com/chess-themes/pieces/neo/150/bb.png',
-        'r': 'https://images.chesscomfiles.com/chess-themes/pieces/neo/150/br.png',
-        'q': 'https://images.chesscomfiles.com/chess-themes/pieces/neo/150/bq.png',
-        'k': 'https://images.chesscomfiles.com/chess-themes/pieces/neo/150/bk.png'
-    }
-};
+// Drop-in pieceImages replacement; original geometric silhouettes, no font or fetch.
+const pieceImages = (() => {
+    const shapes = {
+        p: '<circle cx="24" cy="14" r="6"/><path d="M21 21h6l6 15H15z"/>',
+        n: '<path d="M13 36c0-7 11-9 12-15l-9 4-6-4 9-10V5l6 5c10 2 14 10 12 26z"/>',
+        b: '<path d="M24 7c7 5 10 11 8 16-1 3-4 4-5 5l5 8H16l5-8c-3-1-6-4-6-8s4-9 9-13z"/>',
+        r: '<path d="M11 9h6v5h4V9h6v5h4V9h6v12l-6 4 2 11H15l2-11-6-4z"/>',
+        q: '<path d="M9 15l9 9 6-14 6 14 9-9-5 21H14z"/><circle cx="9" cy="12" r="2.5"/><circle cx="24" cy="7" r="2.5"/><circle cx="39" cy="12" r="2.5"/>',
+        k: '<path d="M24 4v14m-5-9h10" stroke-width="3"/><path d="M17 36l2-9c-10-2-9-13-3-13 3 0 6 2 8 6 2-4 5-6 8-6 6 0 7 11-3 13l2 9z"/>'
+    };
+    return Object.fromEntries(['w', 'b'].map(color => {
+        const [fill, stroke] = color === 'w' ? ['#fff8df', '#272031'] : ['#272031', '#fff8df'];
+        return [color, Object.fromEntries(Object.entries(shapes).map(([type, shape]) => {
+            const detail = type === 'b' ? '<path d="m26 14-4 7" fill="none"/>'
+                : type === 'n' ? '<circle cx="22" cy="15" r="1.25" fill="' + stroke + '" stroke="none"/>' : '';
+            const svg = '<svg xmlns="http://www.w3.org/2000/svg" width="48" height="48" viewBox="0 0 48 48">' +
+                '<g fill="' + fill + '" stroke="' + stroke + '" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round">' +
+                shape + detail + '<rect x="10" y="35" width="28" height="7" rx="2.5"/></g></svg>';
+            return [type, 'data:image/svg+xml,' + encodeURIComponent(svg)];
+        }))];
+    }));
+})();
 
 
 let game = new Chess();
@@ -54,6 +58,8 @@ let socket = null;
 let isMultiplayer = false;
 let myColor = 'w';
 let currentRoomId = null;
+let peerPaused = false;
+let undoPending = false;
 
 // Переворот доски
 let isBoardFlipped = false;
@@ -207,9 +213,14 @@ function initPieces() {
     console.log('[CLIENT] initPieces finished');
 }
 
+function setPieceImage(img, color, type) {
+    img.src = pieceImages[color][type];
+    img.alt = `${pieceNames[type]}, ${color === 'w' ? 'белые' : 'чёрные'}`;
+}
+
 function createPieceDOM(sq, color, type) {
     const img = document.createElement('img');
-    img.src = pieceImages[color][type];
+    setPieceImage(img, color, type);
     img.className = 'piece';
     img.draggable = true;
     img.dataset.square = sq;
@@ -219,7 +230,7 @@ function createPieceDOM(sq, color, type) {
     img.style.left = coords.c * 12.5 + '%';
 
     img.addEventListener('dragstart', (e) => {
-        if (currentHistoryIndex < historyMoves.length - 1) {
+        if (!canPlayOnline() || currentHistoryIndex < historyMoves.length - 1) {
             e.preventDefault();
             return;
         }
@@ -294,7 +305,7 @@ function renderHighlights() {
 
 function handleSquareClick(square) {
     console.log(`[CLIENT] handleSquareClick clicked: ${square}`);
-    if (currentHistoryIndex < historyMoves.length - 1) return;
+    if (!canPlayOnline() || currentHistoryIndex < historyMoves.length - 1) return;
 
     // Перехват клика для активной способности
     if (activeAbility) {
@@ -341,6 +352,7 @@ function handleSquareClick(square) {
 
 function makeMove(from, to, promotion = 'q', emit = true) {
     console.log(`[CLIENT] makeMove(${from}, ${to})`);
+    if (emit && (!canPlayOnline() || (isMultiplayer && game.turn() !== myColor))) return false;
     if (currentHistoryIndex < historyMoves.length - 1) return false;
 
     // Бессмертие: только Король может съесть бессмертную фигуру
@@ -385,7 +397,7 @@ function makeMove(from, to, promotion = 'q', emit = true) {
 
     let move = null;
     try {
-        move = game.move({ from, to, promotion });
+        move = game.move(moveData.promotion ? { from, to, promotion } : { from, to });
     } catch (e) { return false; }
 
     if (move) {
@@ -440,7 +452,7 @@ function animateMove(move) {
     pEl.style.left = `${coords.c * 12.5}%`;
 
     if (move.promotion) {
-        pEl.src = pieceImages[move.color][move.promotion];
+        setPieceImage(pEl, move.color, move.promotion);
     }
 
     // Анимация рокировки
@@ -483,7 +495,7 @@ function animateUndoMove(move) {
 
         // Если было превращение - возвращаем пешку
         if (move.promotion) {
-            pEl.src = pieceImages[move.color]['p'];
+            setPieceImage(pEl, move.color, 'p');
         }
     }
 
@@ -553,7 +565,8 @@ function updateStatus() {
         }
     }
 
-    statusElement.innerText = status;
+    statusElement.innerText = isMultiplayer && !socket?.connected ? 'Восстанавливаем связь…'
+        : isMultiplayer && peerPaused ? 'Соперник переподключается…' : status;
     updateCapturedAndScore();
 }
 
@@ -587,7 +600,7 @@ function updateCapturedAndScore() {
         capturedBlackEl.innerHTML = '';
         blackCaptured.forEach(p => {
             const img = document.createElement('img');
-            img.src = pieceImages['w'][p]; // белая картинка съеденной фигуры
+            setPieceImage(img, 'w', p);
             img.className = 'captured-piece';
             capturedBlackEl.appendChild(img);
         });
@@ -598,7 +611,7 @@ function updateCapturedAndScore() {
         capturedWhiteEl.innerHTML = '';
         whiteCaptured.forEach(p => {
             const img = document.createElement('img');
-            img.src = pieceImages['b'][p]; // черная картинка
+            setPieceImage(img, 'b', p);
             img.className = 'captured-piece';
             capturedWhiteEl.appendChild(img);
         });
@@ -744,9 +757,10 @@ function performUndo() {
 }
 
 btnUndo.addEventListener('click', () => {
-    if (historyMoves.length === 0) return;
+    if (historyMoves.length === 0 || !canPlayOnline()) return;
 
     if (isMultiplayer && currentRoomId && socket) {
+        undoPending = true;
         socket.emit('request_undo', currentRoomId);
         showToast('Запрос об отмене отправлен сопернику...');
     } else {
@@ -761,6 +775,10 @@ function resetGameData() {
     selectedSquare = null;
     validMoves = [];
     appetiteMap = {};
+    immortalSquares = {};
+    xrayBishop = null;
+    activeAbility = null;
+    document.getElementById('ability-choice-modal').style.display = 'none';
 
     isBoardFlipped = isMultiplayer && (myColor === 'b');
     const colEl = document.querySelector('.board-column');
@@ -779,8 +797,10 @@ function resetGameData() {
 }
 
 resetBtn.addEventListener('click', () => {
-    isMultiplayer = false;
-    currentRoomId = null;
+    if (currentRoomId || roomRequestPending) {
+        leaveRoom();
+        return;
+    }
     resetGameData();
     if (navTabs.history.nav && navTabs.history.nav.classList.contains('active')) {
         switchTab('play');
@@ -1156,6 +1176,7 @@ abilityCancel.addEventListener('click', () => {
 });
 
 function selfDestruct(square, emit = true) {
+    if (emit && !canPlayOnline()) return;
     const piece = game.get(square);
     if (!piece) return;
 
@@ -1220,6 +1241,7 @@ function selfDestruct(square, emit = true) {
     updatePieceInfoPanel();
 }
 function activateAbility(square) {
+    if (!canPlayOnline()) return;
     const piece = game.get(square);
     if (!piece || moraleMap[square] !== 10) return;
 
@@ -1656,174 +1678,206 @@ if (nicknameInput) {
 loadProfile();
 
 // --- ЛОГИКА СОКЕТОВ ---
-let isConnecting = false;
+const createBtn = document.getElementById('create-room-btn');
+const joinBtn = document.getElementById('join-room-btn');
+const leaveBtn = document.getElementById('leave-room-btn');
+const codeInput = document.getElementById('join-room-input');
+const roomError = document.getElementById('join-error');
+let roomRequestPending = false;
 
-function ensureSocketConnection(callback) {
-    if (typeof io === 'undefined') {
-        showToast('Ошибка загрузки библиотеки Socket.io');
-        return;
+function canPlayOnline() {
+    return !isMultiplayer || Boolean(socket?.connected && !peerPaused && !undoPending);
+}
+
+function showRoomError(message = '') {
+    roomError.textContent = message;
+    roomError.style.display = message ? 'block' : 'none';
+}
+
+function renderRoom() {
+    createBtn.disabled = joinBtn.disabled = Boolean(currentRoomId) || roomRequestPending;
+    document.getElementById('room-code-display').style.display = currentRoomId ? 'block' : 'none';
+    document.getElementById('room-code').textContent = currentRoomId || '';
+    document.getElementById('room-status').textContent = !socket?.connected ? 'Восстанавливаем связь…'
+        : peerPaused ? 'Соперник переподключается…'
+        : isMultiplayer ? 'Игра идёт' : 'Ожидание подключения соперника…';
+    resetBtn.textContent = currentRoomId ? 'Выйти из комнаты' : 'Новая игра';
+    updateStatus();
+}
+
+function renderPlayers(names = {}) {
+    const topColor = isMultiplayer && myColor === 'b' ? 'w' : 'b';
+    for (const [position, color] of [['top', topColor], ['bottom', topColor === 'w' ? 'b' : 'w']]) {
+        const panel = document.querySelector('.player-info.' + position);
+        const label = color === 'w' ? 'Белые' : 'Черные';
+        panel.querySelector('.player-name').textContent = names[color] ? names[color] + ' (' + label + ')' : label;
+        const score = color === 'w' ? scoreWhiteEl : scoreBlackEl;
+        panel.querySelector('.name').insertBefore(score, position === 'bottom' ? statusElement : null);
+        panel.querySelector('.details').append(color === 'w' ? capturedWhiteEl : capturedBlackEl);
     }
+}
 
-    // Фиксированный адрес сервера
-    let url = 'https://keratose-clausal-nguyet.ngrok-free.dev';
-
-    if (socket) {
-        if (socket.io && socket.io.uri === url && socket.connected) {
-            callback();
-            return;
-        } else if (socket.io && socket.io.uri === url && isConnecting) {
-            socket.once('connect', callback);
-            return;
-        } else {
-            socket.disconnect();
-        }
-    }
-
-    isConnecting = true;
-    socket = io(url, {
-        extraHeaders: {
-            "ngrok-skip-browser-warning": "69420"
-        }
-    });
-    window.socket = socket;
-
-    socket.on('connect', () => {
-        isConnecting = false;
-        callback();
-    });
-
-    socket.on('connect_error', (err) => {
-        isConnecting = false;
-        showToast('Ошибка подключения к серверу: ' + err.message);
-        const btn = document.getElementById('create-room-btn');
-        if (btn) btn.disabled = false;
-        const jBtn = document.getElementById('join-room-btn');
-        if (jBtn) jBtn.disabled = false;
-    });
-
-    socket.on('room_created', (data) => {
-        currentRoomId = data.roomId;
-        myColor = data.color;
-        document.getElementById('room-code').innerText = currentRoomId;
-        document.getElementById('room-code-display').style.display = 'block';
-        showToast('Комната создана! Отправьте код сопернику.');
-    });
-
-    socket.on('room_joined', (data) => {
-        currentRoomId = data.roomId;
-        myColor = data.color;
-    });
-
-    socket.on('game_started', (data) => {
-        isMultiplayer = true;
-
-        let opponentName = myColor === 'w' ? data.guestName : data.hostName;
-        let msg = myColor === 'w'
-            ? 'Белыми (вы ходите первыми)!'
-            : 'Черными (ждите хода соперника).';
-        showToast(`Матч найден! Противник: ${opponentName}. Вы играете ${msg}`);
-
+function finishRoom(message) {
+    currentRoomId = null;
+    peerPaused = false;
+    undoPending = false;
+    document.getElementById('undo-modal').classList.remove('show');
+    if (isMultiplayer) {
+        isMultiplayer = false;
+        renderPlayers();
         resetGameData();
-        switchTab('play');
+    }
+    renderRoom();
+    if (message) {
+        showRoomError(message);
+        showToast(message);
+        switchTab('multi');
+    }
+}
 
-        // Обновляем имена в интерфейсе
-        const nameTop = document.querySelector('.player-info.top .name');
-        const nameBottom = document.querySelector('.player-info.bottom .name');
+function leaveRoom() {
+    if (roomRequestPending) return;
+    if (socket?.connected) socket.emit('leave_room');
+    else if (socket) {
+        socket.disconnect();
+        socket = null;
+    }
+    finishRoom('Вы вышли из комнаты.');
+}
 
-        const myName = nicknameInput ? nicknameInput.value.trim() || 'Гость' : 'Гость';
+function atLatestHistory() {
+    if (currentHistoryIndex < historyMoves.length - 1) jumpToHistory(historyMoves.length - 1);
+}
 
-        if (nameTop && nameBottom) {
-            // В мультиплеере: myColor всегда снизу, кроме случая когда мы черные (тогда доска переворачивается, и мы все равно снизу)
-            nameBottom.innerHTML = `${myName} (${myColor === 'w' ? 'Белые' : 'Черные'}) <span class="score-badge" id="score-${myColor === 'w' ? 'white' : 'black'}"></span> <span class="badge" id="game-status">Ожидание...</span>`;
-            nameTop.innerHTML = `${opponentName} (${myColor === 'w' ? 'Черные' : 'Белые'}) <span class="score-badge" id="score-${myColor === 'w' ? 'black' : 'white'}"></span>`;
-        }
+function setupSocket() {
+    const client = io({ autoConnect: false, timeout: 5000, reconnectionAttempts: 6 });
+    client.on('connect', () => {
+        if (currentRoomId && !client.recovered) finishRoom('Не удалось восстановить комнату.');
+        else renderRoom();
     });
-
-    socket.on('opponent_move', (move) => {
-        // Применяем ход от соперника (с флагом emit = false)
+    client.on('disconnect', () => {
+        if (currentRoomId) renderRoom();
+    });
+    client.io.on('reconnect_failed', () => {
+        if (currentRoomId) finishRoom('Связь с сервером потеряна. Создайте комнату заново.');
+    });
+    client.on('room_presence', ({ paused }) => {
+        peerPaused = paused;
+        renderRoom();
+    });
+    client.on('room_closed', message => {
+        if (currentRoomId) finishRoom(message);
+    });
+    client.on('game_started', data => {
+        if (!currentRoomId) return;
+        isMultiplayer = true;
+        const names = data.hostColor === 'w'
+            ? { w: data.hostName, b: data.guestName } : { w: data.guestName, b: data.hostName };
+        renderPlayers(names);
+        resetGameData();
+        renderRoom();
+        switchTab('play');
+        const opponentName = names[myColor === 'w' ? 'b' : 'w'];
+        showToast(`Матч найден! Противник: ${opponentName}. Вы играете ${myColor === 'w' ? 'белыми' : 'черными'}.`);
+    });
+    client.on('opponent_move', move => {
+        if (!isMultiplayer) return;
+        atLatestHistory();
         makeMove(move.from, move.to, move.promotion, false);
     });
-
-    socket.on('opponent_ability', (data) => {
+    client.on('opponent_ability', data => {
+        if (!isMultiplayer) return;
+        atLatestHistory();
         applyOpponentAbility(data);
     });
-
-    socket.on('undo_requested', () => {
-        const modal = document.getElementById('undo-modal');
-        if (modal) modal.classList.add('show');
+    client.on('undo_requested', () => {
+        if (!isMultiplayer) return;
+        undoPending = true;
+        document.getElementById('undo-modal').classList.add('show');
     });
-
-    socket.on('undo_accepted', () => {
-        showToast('Соперник согласился.');
+    client.on('undo_accepted', () => {
+        if (!isMultiplayer) return;
+        undoPending = false;
+        atLatestHistory();
         performUndo();
+        showToast('Последний ход отменён.');
     });
-
-    socket.on('undo_rejected', () => {
-        showToast('Соперник отказался отменять ход.');
+    client.on('undo_rejected', () => {
+        if (!isMultiplayer) return;
+        undoPending = false;
+        showToast('Ход не отменён.');
     });
-
-    socket.on('opponent_disconnected', () => {
-        showToast('Соперник отключился.');
-        isMultiplayer = false;
-        currentRoomId = null;
-    });
-
-    socket.on('error_message', (msg) => {
-        const errEl = document.getElementById('join-error');
-        if (errEl) {
-            errEl.innerText = msg;
-            errEl.style.display = 'block';
-        } else {
-            showToast(msg);
-        }
-    });
+    return client;
 }
 
-// Обработчики кнопок мультиплеера
-const createBtn = document.getElementById('create-room-btn');
-if (createBtn) {
-    createBtn.addEventListener('click', () => {
-        createBtn.disabled = true;
-        ensureSocketConnection(() => {
-            const color = document.getElementById('host-color-select').value;
-            const nickname = nicknameInput ? nicknameInput.value.trim() || 'Гость' : 'Гость';
-            socket.emit('create_room', { color, nickname });
+function requestRoom(event, data) {
+    if (currentRoomId || roomRequestPending) return;
+    showRoomError();
+    if (typeof io === 'undefined') {
+        showRoomError('Сетевая игра недоступна. Откройте страницу через сервер ZazaMatika.');
+        return;
+    }
+    if (!socket) socket = setupSocket();
+    const client = socket;
+    roomRequestPending = true;
+    renderRoom();
+
+    const send = () => {
+        client.off('connect_error', failed);
+        client.timeout(5000).emit(event, data, (error, result) => {
+            if (error) return failed();
+            roomRequestPending = false;
+            if (result.error) {
+                showRoomError(result.error);
+            } else {
+                currentRoomId = result.roomId;
+                myColor = result.color;
+                if (event === 'create_room') showToast('Комната создана! Отправьте код сопернику.');
+            }
+            renderRoom();
         });
-    });
+    };
+    const failed = () => {
+        client.off('connect', send);
+        client.disconnect();
+        socket = null;
+        roomRequestPending = false;
+        showRoomError('Не удалось связаться с сервером. Попробуйте ещё раз.');
+        renderRoom();
+    };
+    if (client.connected) send();
+    else {
+        client.once('connect_error', failed);
+        client.once('connect', send);
+        client.connect();
+    }
 }
 
-const joinBtn = document.getElementById('join-room-btn');
-if (joinBtn) {
-    joinBtn.addEventListener('click', () => {
-        const code = document.getElementById('join-room-input').value.trim();
-        if (code.length > 0) {
-            joinBtn.disabled = true;
-            ensureSocketConnection(() => {
-                const nickname = nicknameInput ? nicknameInput.value.trim() || 'Гость' : 'Гость';
-                socket.emit('join_room', { roomId: code, nickname });
-                joinBtn.disabled = false;
-            });
+const selectedNickname = () => nicknameInput.value.trim().slice(0, 40) || 'Гость';
+createBtn.addEventListener('click', () => requestRoom('create_room', {
+    color: document.getElementById('host-color-select').value,
+    nickname: selectedNickname()
+}));
+
+function joinRoom() {
+    const roomId = codeInput.value.trim();
+    if (!/^[a-z0-9]{6}$/i.test(roomId)) {
+        showRoomError('Введите код из шести букв или цифр.');
+        return;
+    }
+    requestRoom('join_room', { roomId, nickname: selectedNickname() });
+}
+joinBtn.addEventListener('click', joinRoom);
+codeInput.addEventListener('keydown', event => { if (event.key === 'Enter' && !joinBtn.disabled) joinRoom(); });
+leaveBtn.addEventListener('click', leaveRoom);
+
+for (const [button, event] of [['undo-accept-btn', 'accept_undo'], ['undo-reject-btn', 'reject_undo']]) {
+    document.getElementById(button).addEventListener('click', () => {
+        if (!isMultiplayer || !socket?.connected || peerPaused) {
+            showToast('Дождитесь восстановления связи.');
+            return;
         }
-    });
-}
-
-const acceptUndoBtn = document.getElementById('undo-accept-btn');
-if (acceptUndoBtn) {
-    acceptUndoBtn.addEventListener('click', () => {
         document.getElementById('undo-modal').classList.remove('show');
-        if (currentRoomId && socket) {
-            socket.emit('accept_undo', currentRoomId);
-            performUndo(); // Также откатываем у себя
-        }
-    });
-}
-
-const rejectUndoBtn = document.getElementById('undo-reject-btn');
-if (rejectUndoBtn) {
-    rejectUndoBtn.addEventListener('click', () => {
-        document.getElementById('undo-modal').classList.remove('show');
-        if (currentRoomId && socket) {
-            socket.emit('reject_undo', currentRoomId);
-        }
+        socket.emit(event, currentRoomId);
     });
 }
